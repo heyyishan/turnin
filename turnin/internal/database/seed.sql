@@ -74,3 +74,7 @@ INSERT OR IGNORE INTO submissions (id, assignment_id, student_id, file_url, stat
 -- Raft Consensus Lab (open)
 ('e0000000-0000-4000-8000-000000000020','d0000000-0000-4000-8000-000000000005','b0000000-0000-4000-8000-000000000004','/uploads/seed/ananya_reddy_raft_lab.zip','Scanned: 0% Plagiarism',NULL,datetime('now','-5 hours','-50 minutes'));
 
+
+-- Demo roster preserves the original seed's course access.
+INSERT OR IGNORE INTO enrolments (course_id,user_id,membership)
+SELECT c.id,u.id,'student' FROM courses c CROSS JOIN users u WHERE u.role='student';

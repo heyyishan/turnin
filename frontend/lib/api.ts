@@ -1,5 +1,5 @@
 import { clearSession, readSession } from "./session";
-import type { Assignment, Session, Submission } from "./types";
+import type { Assignment, Session, Submission, SimilarityEvidence } from "./types";
 
 const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080";
 
@@ -46,6 +46,7 @@ export const api = {
     }),
 
   listAssignments: () => json<Assignment[]>("/api/assignments"),
+  evidence: (id: string) => json<SimilarityEvidence[]>(`/api/submissions/${id}/evidence`),
   listSubmissions: () => json<Submission[]>("/api/submissions"),
   gradeSubmission: (submissionId: string, score: number) =>
     json<Submission>(`/api/submissions/${submissionId}/grade`, {

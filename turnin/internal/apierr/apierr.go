@@ -45,4 +45,3 @@ func Handler(c *fiber.Ctx, err error) error {
 		"error": fiber.Map{"code": ae.Code, "message": ae.Message},
 	})
 }
-

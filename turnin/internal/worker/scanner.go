@@ -4,6 +4,7 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -22,13 +23,18 @@ import (
 //   - Recover() re-dispatches rows left 'Pending' by a crash or hard stop, so
 //     in-process goroutines never leave work permanently orphaned.
 type Scanner struct {
-	db       *gorm.DB
-	duration time.Duration
-	wg       sync.WaitGroup
+	db        *gorm.DB
+	duration  time.Duration
+	uploadDir string
+	wg        sync.WaitGroup
 }
 
-func NewScanner(db *gorm.DB, duration time.Duration) *Scanner {
-	return &Scanner{db: db, duration: duration}
+func NewScanner(db *gorm.DB, duration time.Duration, uploadDir ...string) *Scanner {
+	dir := "uploads"
+	if len(uploadDir) > 0 {
+		dir = uploadDir[0]
+	}
+	return &Scanner{db: db, duration: duration, uploadDir: dir}
 }
 
 // Dispatch spawns the background goroutine and returns immediately.
@@ -49,11 +55,17 @@ func (s *Scanner) scan(id uuid.UUID) {
 	started := time.Now()
 	log.Printf("[scanner] submission=%s status=started simulated_work=%s", id, s.duration)
 
-	time.Sleep(s.duration) // stand-in for fingerprinting + corpus comparison
+	time.Sleep(s.duration)
+	score, err := s.scanEvidence(id)
+	status := fmt.Sprintf("Scanned: %.0f%% Similarity", score)
+	if err != nil {
+		log.Printf("[scanner] evidence unavailable submission=%s error=%v", id, err)
+		status = "Scan unavailable"
+	}
 
 	res := s.db.Model(&models.Submission{}).
 		Where("id = ? AND status = ?", id, models.StatusPending).
-		Update("status", models.StatusScanned)
+		Update("status", status)
 
 	switch {
 	case res.Error != nil:
@@ -62,7 +74,7 @@ func (s *Scanner) scan(id uuid.UUID) {
 		log.Printf("[scanner] submission=%s status=skipped reason=no-longer-pending", id)
 	default:
 		log.Printf("[scanner] submission=%s status=completed result=%q elapsed=%s",
-			id, models.StatusScanned, time.Since(started).Round(time.Millisecond))
+			id, status, time.Since(started).Round(time.Millisecond))
 	}
 }
 
@@ -90,4 +102,3 @@ func (s *Scanner) Wait(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
-

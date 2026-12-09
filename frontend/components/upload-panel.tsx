@@ -95,7 +95,7 @@ export function UploadPanel({ assignment, onSubmit }: Props) {
           {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
 
           <div className="flex items-center justify-between">
-            <p className="font-mono text-[11px] text-muted-foreground">Due {formatDateTime(assignment.deadline)}</p>
+            <p className="font-mono text-[11px] text-muted-foreground">Due {formatDateTime(assignment.deadline)}{(assignment.late_penalty_per_day ?? -1) >= 0 ? " · Late submissions accepted" : ""}</p>
             <Button type="submit" disabled={!file}>Submit</Button>
           </div>
         </form>

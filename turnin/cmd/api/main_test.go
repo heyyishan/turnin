@@ -1,176 +1,167 @@
 package main
-import "turnin/internal/routes"
-
 
 import (
+	"bytes"
 	"context"
-	"flag"
-	"log"
-	"os"
-	"os/signal"
-	"syscall"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/google/uuid"
 
 	"turnin/internal/apierr"
 	"turnin/internal/auth"
 	"turnin/internal/config"
 	"turnin/internal/database"
+	"turnin/internal/models"
+	"turnin/internal/routes"
 	"turnin/internal/worker"
 )
 
-func main() {
-	seed := flag.Bool("seed", false, "apply the embedded idempotent seed data before serving")
-	flag.Parse()
-	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-
-	cfg, err := config.Load()
-	if err != nil {
-		log.Fatalf("config: %v", err)
-	}
-	if err := os.MkdirAll(cfg.UploadDir, 0o750); err != nil {
-		log.Fatalf("uploads dir: %v", err)
-	}
-
-	db, err := database.Open(cfg.DBPath)
-	if err != nil {
-		log.Fatalf("database: %v", err)
-	}
-	sqlDB, _ := db.DB()
-	defer sqlDB.Close()
-
-	if err := database.Migrate(db); err != nil {
-		log.Fatalf("migrate: %v", err)
-	}
-	if *seed {
-		if err := database.Seed(db); err != nil {
-			log.Fatalf("seed: %v", err)
-		}
-		log.Println("[seed] applied")
-	}
-
-	scanner := worker.NewScanner(db, cfg.ScanDuration)
-	if n, err := scanner.Recover(); err != nil {
-		log.Printf("[scanner] recovery failed: %v", err)
-	} else if n > 0 {
-		log.Printf("[scanner] recovered %d stranded submission(s)", n)
-	}
-
-	app := fiber.New(fiber.Config{
-		AppName:      "turnin",
-		ErrorHandler: apierr.Handler,
-		BodyLimit:    int(cfg.MaxUploadBytes) + (1 << 20), // file + multipart overhead
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 30 * time.Second,
-	})
-	routes.Register(app, routes.Deps{
-		Config: cfg, DB: db, Auth: auth.NewService(cfg.JWTSecret, cfg.JWTTTL), Scanner: scanner,
-	})
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- app.Listen(cfg.Addr) }()
-
-	select {
-	case err := <-serveErr:
-		log.Fatalf("server: %v", err)
-	case <-ctx.Done():
-		log.Println("[shutdown] signal received, draining")
-	}
-
-	if err := app.ShutdownWithTimeout(10 * time.Second); err != nil {
-		log.Printf("[shutdown] http: %v", err)
-	}
-	drain, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := scanner.Wait(drain); err != nil {
-		log.Println("[shutdown] scans still in flight; they remain 'Pending' and will be recovered on next boot")
-	}
-}
-
-
-// 5. Professor Grading, Bounds Validation, IDOR & Student Visibility Test
 func TestProfessorGradingLifecycle(t *testing.T) {
-	env := setupTestEnv(t, 20*time.Millisecond)
-	stud1Tok, _ := env.authSvc.Issue(&env.stud1)
-	prof1Tok, _ := env.authSvc.Issue(&env.prof1)
-	prof2Tok, _ := env.authSvc.Issue(&env.prof2)
+	t.Setenv("DATABASE_URL", "")
+	dir := t.TempDir()
+	db, err := database.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := database.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
 
-	// Student 1 submits work on openAsg (MaxScore = 100)
-	upReq := buildMultipartReq(
-		t,
-		"/api/assignments/"+env.openAsg.ID.String()+"/submissions",
-		stud1Tok,
-		"rbtree.cpp",
-		[]byte("#include <iostream>\nint main() { return 0; }\n"),
-	)
-	upRes, _ := env.app.Test(upReq, -1)
+	student := models.User{Name: "Student", Email: "student@example.test", PasswordHash: "unused", Role: models.RoleStudent}
+	owner := models.User{Name: "Owner", Email: "owner@example.test", PasswordHash: "unused", Role: models.RoleProfessor}
+	outsider := models.User{Name: "Outsider", Email: "outsider@example.test", PasswordHash: "unused", Role: models.RoleProfessor}
+	for _, u := range []*models.User{&student, &owner, &outsider} {
+		if err := db.Create(u).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	course := models.Course{Title: "Test course", ProfessorID: owner.ID}
+	if err := db.Create(&course).Error; err != nil {
+		t.Fatal(err)
+	}
+	asg := models.Assignment{CourseID: course.ID, Title: "Test assignment", Deadline: time.Now().Add(time.Hour).UTC(), MaxScore: 100, LatePenaltyPerDay: -1}
+	if err := db.Create(&asg).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&models.Enrolment{CourseID: course.ID, UserID: student.ID, Membership: "student"}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{UploadDir: dir, MaxUploadBytes: 10 << 20, AllowedOrigins: "http://localhost:3000"}
+	authSvc := auth.NewService("test-secret-not-for-production", time.Hour)
+	scanner := worker.NewScanner(db, 100*time.Millisecond, dir)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := scanner.Wait(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	app := fiber.New(fiber.Config{ErrorHandler: apierr.Handler})
+	routes.Register(app, routes.Deps{Config: cfg, DB: db, Auth: authSvc, Scanner: scanner})
+
+	token := func(u *models.User) string {
+		t.Helper()
+		tok, err := authSvc.Issue(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	request := func(method, path, tok, contentType string, body io.Reader, want int) []byte {
+		t.Helper()
+		req := httptest.NewRequest(method, path, body)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		res, err := app.Test(req, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode != want {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, path, res.StatusCode, want, raw)
+		}
+		return raw
+	}
+
+	st, ot, xt := token(&student), token(&owner), token(&outsider)
+	var payload bytes.Buffer
+	mp := multipart.NewWriter(&payload)
+	part, err := mp.CreateFormFile("file", "rbtree.cpp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(part, "int main() { int x = 2; return x + 1; }\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mp.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	var created struct {
 		Data models.Submission `json:"data"`
 	}
-	raw, _ := io.ReadAll(upRes.Body)
-	_ = json.Unmarshal(raw, &created)
-	gradeURL := "/api/submissions/" + created.Data.ID.String() + "/grade"
-
-	// 1. Student attempting to grade their own submission -> 403 Forbidden
-	studGradeReq := httptest.NewRequest(http.MethodPatch, gradeURL, bytes.NewBufferString(`{"score":100}`))
-	studGradeReq.Header.Set("Content-Type", "application/json")
-	studGradeReq.Header.Set("Authorization", "Bearer "+stud1Tok)
-	if r, _ := env.app.Test(studGradeReq, -1); r.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for student grading, got %d", r.StatusCode)
+	raw := request(http.MethodPost, "/api/assignments/"+asg.ID.String()+"/submissions", st, mp.FormDataContentType(), &payload, http.StatusCreated)
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Data.ID == uuid.Nil {
+		t.Fatal("submission ID missing")
 	}
 
-	// 2. Non-owning Professor 2 attempting to grade -> 403 Forbidden
-	prof2GradeReq := httptest.NewRequest(http.MethodPatch, gradeURL, bytes.NewBufferString(`{"score":90}`))
-	prof2GradeReq.Header.Set("Content-Type", "application/json")
-	prof2GradeReq.Header.Set("Authorization", "Bearer "+prof2Tok)
-	if r, _ := env.app.Test(prof2GradeReq, -1); r.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for non-course professor grading, got %d", r.StatusCode)
+	path := "/api/submissions/" + created.Data.ID.String() + "/grade"
+	grade := func(tok, body string, want int) {
+		t.Helper()
+		request(http.MethodPatch, path, tok, "application/json", bytes.NewBufferString(body), want)
 	}
+	grade(st, `{"score":100}`, http.StatusForbidden)
+	grade(xt, `{"score":90}`, http.StatusForbidden)
+	grade(ot, `{"score":105}`, http.StatusUnprocessableEntity)
+	grade(ot, `{"score":92}`, http.StatusOK)
 
-	// 3. Score > MaxScore (105 > 100) -> 422 Unprocessable Entity
-	overGradeReq := httptest.NewRequest(http.MethodPatch, gradeURL, bytes.NewBufferString(`{"score":105}`))
-	overGradeReq.Header.Set("Content-Type", "application/json")
-	overGradeReq.Header.Set("Authorization", "Bearer "+prof1Tok)
-	if r, _ := env.app.Test(overGradeReq, -1); r.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("expected 422 for score > max_score, got %d", r.StatusCode)
-	}
-
-	// 4. Owning Professor 1 grades with 92 -> 200 OK, status = "Graded", score = 92
-	okGradeReq := httptest.NewRequest(http.MethodPatch, gradeURL, bytes.NewBufferString(`{"score":92}`))
-	okGradeReq.Header.Set("Content-Type", "application/json")
-	okGradeReq.Header.Set("Authorization", "Bearer "+prof1Tok)
-	okRes, _ := env.app.Test(okGradeReq, -1)
-	if okRes.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on valid grade, got %d", okRes.StatusCode)
-	}
-
-	// 5. Wait for background scanner to finish and verify it did NOT clobber "Graded"
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = env.scanner.Wait(ctx)
+	if err := scanner.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
 
-	// 6. Student fetches GET /api/assignments and sees status="Graded" and score=92
-	asgReq := httptest.NewRequest(http.MethodGet, "/api/assignments", nil)
-	asgReq.Header.Set("Authorization", "Bearer "+stud1Tok)
-	asgRes, _ := env.app.Test(asgReq, -1)
-	var asgList struct {
+	var result struct {
 		Data []struct {
 			ID         uuid.UUID          `json:"id"`
 			Submission *models.Submission `json:"submission"`
 		} `json:"data"`
 	}
-	asgBytes, _ := io.ReadAll(asgRes.Body)
-	_ = json.Unmarshal(asgBytes, &asgList)
-
-	for _, a := range asgList.Data {
-		if a.ID == env.openAsg.ID {
-			if a.Submission == nil || a.Submission.Status != models.StatusGraded || a.Submission.Score == nil || *a.Submission.Score != 92 {
-				t.Fatalf("student view mismatch after grading: %+v", a.Submission)
+	raw = request(http.MethodGet, "/api/assignments", st, "", nil, http.StatusOK)
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range result.Data {
+		if a.ID == asg.ID {
+			s := a.Submission
+			if s == nil || s.Status != models.StatusGraded || s.Score == nil || *s.Score != 92 {
+				t.Fatalf("student view mismatch: %+v", s)
 			}
+			return
 		}
 	}
+	t.Fatal("assignment not found in student view")
 }

@@ -105,7 +105,7 @@ export default function StudentDashboard() {
   if (!session) return null;
 
   const now = Date.now();
-  const isOpen = (a: Assignment) => new Date(a.deadline).getTime() > now;
+  const isOpen = (a: Assignment) => (a.late_penalty_per_day ?? -1) >= 0 || new Date(a.deadline).getTime() > now;
   const sorted = [...rows].sort((x, y) => {
     const rank = (a: (typeof rows)[number]) => (!a.submission && isOpen(a) ? 0 : a.submission ? 1 : 2);
     return rank(x) - rank(y) || +new Date(x.deadline) - +new Date(y.deadline);

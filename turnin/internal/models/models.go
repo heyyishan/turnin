@@ -37,13 +37,14 @@ type Course struct {
 }
 
 type Assignment struct {
-	ID          uuid.UUID `gorm:"type:text;primaryKey" json:"id"`
-	CourseID    uuid.UUID `gorm:"type:text;not null;index" json:"course_id"`
-	Course      *Course   `gorm:"foreignKey:CourseID;constraint:OnDelete:CASCADE" json:"course,omitempty"`
-	Title       string    `gorm:"not null" json:"title"`
-	Description string    `gorm:"not null;default:''" json:"description"`
-	Deadline    time.Time `gorm:"not null;index" json:"deadline"`
-	MaxScore    int       `gorm:"not null;check:max_score > 0" json:"max_score"`
+	ID                uuid.UUID `gorm:"type:text;primaryKey" json:"id"`
+	CourseID          uuid.UUID `gorm:"type:text;not null;index" json:"course_id"`
+	Course            *Course   `gorm:"foreignKey:CourseID;constraint:OnDelete:CASCADE" json:"course,omitempty"`
+	Title             string    `gorm:"not null" json:"title"`
+	Description       string    `gorm:"not null;default:''" json:"description"`
+	Deadline          time.Time `gorm:"not null;index" json:"deadline"`
+	LatePenaltyPerDay int       `gorm:"not null;default:-1;check:late_penalty_per_day >= -1 AND late_penalty_per_day <= 100" json:"late_penalty_per_day"`
+	MaxScore          int       `gorm:"not null;check:max_score > 0" json:"max_score"`
 }
 
 type Submission struct {
@@ -58,6 +59,7 @@ type Submission struct {
 
 	FileURL     string    `gorm:"not null" json:"file_url"`
 	Status      string    `gorm:"not null;default:Pending;index" json:"status"`
+	RawScore    *int      `json:"raw_score"`
 	Score       *int      `gorm:"check:score IS NULL OR score >= 0" json:"score"`
 	SubmittedAt time.Time `gorm:"not null;index" json:"submitted_at"`
 }
@@ -73,4 +75,3 @@ func assignID(id *uuid.UUID) error {
 	}
 	return nil
 }
-

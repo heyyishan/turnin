@@ -1,6 +1,6 @@
 package main
-import "turnin/internal/routes"
 
+import "turnin/internal/routes"
 
 import (
 	"context"
@@ -50,7 +50,7 @@ func main() {
 		log.Println("[seed] applied")
 	}
 
-	scanner := worker.NewScanner(db, cfg.ScanDuration)
+	scanner := worker.NewScanner(db, cfg.ScanDuration, cfg.UploadDir)
 	if n, err := scanner.Recover(); err != nil {
 		log.Printf("[scanner] recovery failed: %v", err)
 	} else if n > 0 {
@@ -90,4 +90,3 @@ func main() {
 		log.Println("[shutdown] scans still in flight; they remain 'Pending' and will be recovered on next boot")
 	}
 }
-

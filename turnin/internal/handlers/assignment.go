@@ -34,8 +34,10 @@ func (h *AssignmentHandler) List(c *fiber.Ctx) error {
 
 	q := h.db.WithContext(ctx).Preload("Course").Order("deadline ASC")
 	if claims.Role == models.RoleProfessor {
-		owned := h.db.Model(&models.Course{}).Select("id").Where("professor_id = ?", uid)
+		owned := staffCourses(h.db, uid)
 		q = q.Where("course_id IN (?)", owned)
+	} else {
+		q = q.Where("course_id IN (?)", h.db.Model(&models.Enrolment{}).Select("course_id").Where("user_id = ? AND membership = ?", uid, "student"))
 	}
 	var assignments []models.Assignment
 	if err := q.Find(&assignments).Error; err != nil {
@@ -85,17 +87,23 @@ func (h *AssignmentHandler) List(c *fiber.Ctx) error {
 		}
 		for i := range views {
 			views[i].Submission = byAssignment[views[i].ID.String()]
+			due, err := effectiveDeadline(h.db, views[i].Assignment, uid)
+			if err != nil {
+				return err
+			}
+			views[i].Deadline = due
 		}
 	}
 	return c.JSON(fiber.Map{"data": views})
 }
 
 type createAssignmentRequest struct {
-	CourseID    uuid.UUID `json:"course_id"`
-	Title       string    `json:"title"`
-	Description string    `json:"description"`
-	Deadline    time.Time `json:"deadline"`
-	MaxScore    int       `json:"max_score"`
+	CourseID          uuid.UUID `json:"course_id"`
+	Title             string    `json:"title"`
+	Description       string    `json:"description"`
+	Deadline          time.Time `json:"deadline"`
+	LatePenaltyPerDay *int      `json:"late_penalty_per_day"`
+	MaxScore          int       `json:"max_score"`
 }
 
 func (h *AssignmentHandler) Create(c *fiber.Ctx) error {
@@ -129,14 +137,31 @@ func (h *AssignmentHandler) Create(c *fiber.Ctx) error {
 		return apierr.Forbidden("not_course_owner", "You do not teach this course")
 	}
 
-	a := models.Assignment{
-		CourseID:    req.CourseID,
-		Title:       req.Title,
-		Description: strings.TrimSpace(req.Description),
-		Deadline:    req.Deadline.UTC(),
-		MaxScore:    req.MaxScore,
+	rate := -1
+	if req.LatePenaltyPerDay != nil {
+		rate = *req.LatePenaltyPerDay
 	}
-	if err := h.db.WithContext(c.UserContext()).Create(&a).Error; err != nil {
+	if rate < -1 || rate > 100 {
+		return apierr.BadRequest("invalid_late_penalty", "Use -1 for hard cutoff or 0-100 percent per day")
+	}
+	a := models.Assignment{
+		LatePenaltyPerDay: rate,
+		CourseID:          req.CourseID,
+		Title:             req.Title,
+		Description:       strings.TrimSpace(req.Description),
+		Deadline:          req.Deadline.UTC(),
+		MaxScore:          req.MaxScore,
+	}
+	if err := h.db.WithContext(c.UserContext()).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&a).Error; err != nil {
+			return err
+		}
+		if rate == 0 {
+			a.LatePenaltyPerDay = 0
+			return tx.Model(&a).Update("late_penalty_per_day", 0).Error
+		}
+		return nil
+	}); err != nil {
 		if errors.Is(err, gorm.ErrForeignKeyViolated) {
 			return apierr.NotFound("course_not_found", "Course does not exist")
 		}

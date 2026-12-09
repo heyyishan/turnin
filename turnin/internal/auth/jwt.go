@@ -61,4 +61,3 @@ func (s *Service) Parse(raw string) (*Claims, error) {
 	}
 	return &claims, nil
 }
-

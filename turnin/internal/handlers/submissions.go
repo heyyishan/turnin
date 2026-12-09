@@ -79,7 +79,14 @@ func (h *SubmissionHandler) Grade(c *fiber.Ctx) error {
 	}
 
 	// Ownership check: a professor may only grade submissions for courses they teach.
-	if sub.Assignment == nil || sub.Assignment.Course == nil || sub.Assignment.Course.ProfessorID != profID {
+	if sub.Assignment == nil {
+		return apierr.NotFound("submission_not_found", "Submission not found")
+	}
+	allowed, err := staff(h.db, sub.Assignment.CourseID, profID)
+	if err != nil {
+		return err
+	}
+	if !allowed {
 		return apierr.Forbidden("not_course_owner", "You do not teach the course for this submission")
 	}
 
@@ -91,12 +98,20 @@ func (h *SubmissionHandler) Grade(c *fiber.Ctx) error {
 		)
 	}
 
-	sub.Score = &score
+	due, err := effectiveDeadline(h.db, *sub.Assignment, sub.StudentID)
+	if err != nil {
+		return err
+	}
+	awarded := penalty(score, sub.Assignment.MaxScore, sub.Assignment.LatePenaltyPerDay, sub.SubmittedAt, due)
+	sub.Score = &awarded
+	sub.RawScore = &score
 	sub.Status = models.StatusGraded
-
-	if err := h.db.WithContext(ctx).
-		Model(&sub).
-		Updates(map[string]any{"score": score, "status": models.StatusGraded}).Error; err != nil {
+	if err := h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&sub).Updates(map[string]any{"score": awarded, "raw_score": score, "status": models.StatusGraded}).Error; err != nil {
+			return err
+		}
+		return tx.Create(&models.GradeHistory{SubmissionID: sub.ID, ActorID: profID, RawScore: score, AwardedScore: awarded}).Error
+	}); err != nil {
 		return err
 	}
 
@@ -128,7 +143,18 @@ func (h *SubmissionHandler) Create(c *fiber.Ctx) error {
 		}
 		return err
 	}
-	if !time.Now().Before(assignment.Deadline) {
+	enrolled, err := member(h.db, assignment.CourseID, studentID, "student")
+	if err != nil {
+		return err
+	}
+	if !enrolled {
+		return apierr.Forbidden("not_enrolled", "You are not enrolled in this course")
+	}
+	due, err := effectiveDeadline(h.db, assignment, studentID)
+	if err != nil {
+		return err
+	}
+	if assignment.LatePenaltyPerDay < 0 && !time.Now().Before(due) {
 		return apierr.Unprocessable("deadline_passed", "The deadline for this assignment has passed")
 	}
 
@@ -190,11 +216,11 @@ func (h *SubmissionHandler) List(c *fiber.Ctx) error {
 
 	q := h.db.WithContext(c.UserContext()).Preload("Assignment.Course").Order("submitted_at DESC")
 	if claims.Role == models.RoleProfessor {
-		courses := h.db.Model(&models.Course{}).Select("id").Where("professor_id = ?", uid)
+		courses := staffCourses(h.db, uid)
 		assignments := h.db.Model(&models.Assignment{}).Select("id").Where("course_id IN (?)", courses)
 		q = q.Preload("Student").Where("assignment_id IN (?)", assignments)
 	} else {
-		q = q.Where("student_id = ?", uid)
+		q = q.Where("student_id = ? AND assignment_id IN (?)", uid, h.db.Model(&models.Assignment{}).Select("id").Where("course_id IN (?)", h.db.Model(&models.Enrolment{}).Select("course_id").Where("user_id = ? AND membership = ?", uid, "student")))
 	}
 
 	var subs []models.Submission
@@ -228,9 +254,19 @@ func (h *SubmissionHandler) Download(c *fiber.Ctx) error {
 	allowed := false
 	switch claims.Role {
 	case models.RoleStudent:
-		allowed = sub.StudentID == uid
+		if sub.Assignment != nil && sub.StudentID == uid {
+			allowed, err = member(h.db, sub.Assignment.CourseID, uid, "student")
+			if err != nil {
+				return err
+			}
+		}
 	case models.RoleProfessor:
-		allowed = sub.Assignment != nil && sub.Assignment.Course != nil && sub.Assignment.Course.ProfessorID == uid
+		if sub.Assignment != nil {
+			allowed, err = staff(h.db, sub.Assignment.CourseID, uid)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	if !allowed {
 		return apierr.NotFound("submission_not_found", "Submission not found")

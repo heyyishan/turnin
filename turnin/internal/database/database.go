@@ -39,7 +39,7 @@ func Open(sqlitePath string) (*gorm.DB, error) {
 }
 
 func Migrate(db *gorm.DB) error {
-	return db.AutoMigrate(&models.User{}, &models.Course{}, &models.Assignment{}, &models.Submission{})
+	return db.AutoMigrate(&models.User{}, &models.Course{}, &models.Assignment{}, &models.Submission{}, &models.Enrolment{}, &models.DeadlineOverride{}, &models.GradeHistory{}, &models.FingerprintRecord{}, &models.SimilarityEvidence{})
 }
 
 func Seed(db *gorm.DB) error {

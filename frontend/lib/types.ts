@@ -10,6 +10,7 @@ export interface Assignment {
   description: string;
   deadline: string;
   max_score: number;
+  late_penalty_per_day?: number;
   course?: Course;
   submission_count?: number;          // professors
   submission?: Submission | null;     // students
@@ -22,6 +23,7 @@ export interface Submission {
   file_url: string;
   status: string;
   score: number | null;
+  raw_score?: number | null;
   submitted_at: string;
   student?: User;
   assignment?: Assignment;
@@ -30,3 +32,6 @@ export interface Submission {
 }
 
 export interface Session { token: string; user: User }
+
+export interface EvidenceMatch { LeftStart:number; LeftEnd:number; RightStart:number; RightEnd:number }
+export interface SimilarityEvidence { OtherID:string; Score:number; Left:string; Right:string; Matches:EvidenceMatch[] }

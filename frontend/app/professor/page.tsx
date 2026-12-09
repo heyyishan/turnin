@@ -13,7 +13,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { api, messageOf } from "@/lib/api";
 import { displayFileName, formatDateTime, relativeTime } from "@/lib/format";
 import { useSession } from "@/lib/session";
-import type { Assignment, Submission } from "@/lib/types";
+import type { Assignment, Submission, SimilarityEvidence } from "@/lib/types";
+import { EvidenceViewer } from "@/components/evidence-viewer";
 import { cn } from "@/lib/utils";
 
 export default function ProfessorDashboard() {
@@ -22,6 +23,8 @@ export default function ProfessorDashboard() {
   const [submissions, setSubmissions] = useState<Submission[] | null>(null);
   const [filterId, setFilterId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [evidence, setEvidence] = useState<SimilarityEvidence[] | null>(null);
+  async function showEvidence(id:string) {try { setEvidence(null); setEvidence(await api.evidence(id)); } catch(e){setError(messageOf(e));}}
 
   // Inline grading state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -64,7 +67,7 @@ export default function ProfessorDashboard() {
   function startGrading(s: Submission) {
     setError(null);
     setEditingId(s.id);
-    setDraftScore(s.score !== null ? String(s.score) : "");
+    setDraftScore(s.score !== null ? String(s.raw_score ?? s.score) : "");
   }
 
   async function saveGrade(s: Submission) {
@@ -264,6 +267,7 @@ export default function ProfessorDashboard() {
                   </TableCell>
                   <TableCell>
                     <StatusBadge status={s.status} syncing={s.optimistic || savingId === s.id} />
+                    <Button variant="ghost" size="sm" onClick={() => void showEvidence(s.id)}>Similarity evidence</Button>
                   </TableCell>
                   <TableCell className="text-right">
                     {isEditing ? (
@@ -336,6 +340,7 @@ export default function ProfessorDashboard() {
           </TableBody>
         </Table>
       </Card>
+    {evidence !== null && <EvidenceViewer rows={evidence} onClose={() => setEvidence(null)} />}
     </AppShell>
   );
 }
